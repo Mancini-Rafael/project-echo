@@ -11,7 +11,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import soundfile as sf
@@ -22,6 +22,30 @@ if TYPE_CHECKING:
 
 class RecorderError(Exception):
     """Raised when audio capture fails."""
+
+
+class MicrophoneError(RecorderError):
+    """Raised when the microphone cannot be opened, even after a device refresh."""
+
+
+# Right after a wake or a dock change, macOS can need a moment to settle on a
+# default input, so the second attempt waits briefly.
+_RETRY_DELAY_SECONDS = 0.3
+
+
+def _refresh_devices(sd: Any) -> None:
+    """Make PortAudio re-read the device list.
+
+    PortAudio reads it once, at initialization. When a device disappears later
+    (unplugged, undocked, sleep), opening the stale default fails with '!obj' /
+    -9986 until it is re-initialized. sounddevice has no public call for this,
+    which is why its version is pinned. Only safe with no stream open.
+    """
+    try:
+        sd._terminate()
+    except Exception:
+        pass  # already down after an earlier failed refresh
+    sd._initialize()
 
 
 @dataclass
@@ -75,20 +99,32 @@ class RecordingSession:
                 f"Audio input unavailable: {e}. Install it with `brew install portaudio`."
             ) from e
         try:
-            self._stream = sd.InputStream(
-                samplerate=self._sample_rate,
-                channels=self._channels,
-                dtype="int16",
-                callback=self._callback,
-            )
-            self._stream.start()
-        except Exception as e:
-            self._stream = None
-            raise RecorderError(
-                f"Failed to open microphone: {e}. "
-                "Grant Terminal mic access in System Settings → Privacy & Security → Microphone."
-            ) from e
+            self._stream = self._open_stream(sd)
+        except Exception:
+            time.sleep(_RETRY_DELAY_SECONDS)
+            try:
+                self._stream = self._open_stream(sd)
+            except Exception as e:
+                raise MicrophoneError(
+                    f"Failed to open microphone: {e}. Check that a microphone is connected "
+                    "and allowed in System Settings → Privacy & Security → Microphone."
+                ) from e
         self._start_time = time.monotonic()
+
+    def _open_stream(self, sd: Any) -> sd.InputStream:
+        _refresh_devices(sd)
+        stream = sd.InputStream(
+            samplerate=self._sample_rate,
+            channels=self._channels,
+            dtype="int16",
+            callback=self._callback,
+        )
+        try:
+            stream.start()
+        except Exception:
+            stream.close()
+            raise
+        return stream
 
     def stop(self, output_path: Path) -> RecordingResult:
         if self._stream is None or self._start_time is None:

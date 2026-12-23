@@ -22,6 +22,10 @@ BACKENDS: tuple[Backend, ...] = ("openai", "local")
 
 TranscribeFn = Callable[..., str]
 
+# The hotkey is ignored while a dictation is processing, so a hung whisper-cli
+# would block it forever. Videos (`ec video`) have no limit.
+DICTATION_TIMEOUT_SECONDS = 120.0
+
 
 def local_transcribe_fn(local: LocalWhisperConfig) -> TranscribeFn:
     """Build a `transcribe`-compatible function backed by local whisper.cpp."""
@@ -44,6 +48,7 @@ def local_transcribe_fn(local: LocalWhisperConfig) -> TranscribeFn:
                 language=language,
                 vocabulary_prompt=vocabulary_prompt,
                 source=wav_path.name,
+                timeout=DICTATION_TIMEOUT_SECONDS,
             )
         except WhisperCppError as e:
             raise TranscriberError(f"local transcription failed: {e}") from e

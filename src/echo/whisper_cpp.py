@@ -152,13 +152,16 @@ def transcribe_with_timestamps(
     language: str,
     vocabulary_prompt: str,
     source: str,
+    timeout: float | None = None,
     run: Runner = subprocess.run,
 ) -> TimedTranscript:
     with tempfile.TemporaryDirectory(prefix="echo-whisper-") as tmp:
         out_base = Path(tmp) / "transcript"
         argv = build_command(config, wav_path, out_base, language, vocabulary_prompt)
         try:
-            completed = run(argv, check=False, capture_output=True, text=True)
+            completed = run(argv, check=False, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            raise WhisperCppError(f"{config.binary} timed out after {timeout:.0f}s") from e
         except FileNotFoundError as e:
             raise WhisperCppError(
                 f"{config.binary} not found. Install it with `brew install whisper-cpp` "

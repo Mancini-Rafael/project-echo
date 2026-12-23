@@ -81,3 +81,11 @@ def test_local_fn_maps_whisper_errors_to_transcriber_error(mocker, tmp_path: Pat
 
     with pytest.raises(TranscriberError, match="local transcription failed: decoder died"):
         _call(local_transcribe_fn(_local()), tmp_path / "a.wav")
+
+
+def test_local_dictation_has_a_two_minute_limit(mocker, tmp_path: Path) -> None:
+    run = mocker.patch("echo.backends.transcribe_with_timestamps", return_value=_transcript("x"))
+
+    _call(local_transcribe_fn(_local()), tmp_path / "a.wav")
+
+    assert run.call_args.kwargs["timeout"] == 120.0

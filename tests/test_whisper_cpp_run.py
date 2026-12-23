@@ -90,7 +90,12 @@ def test_transcribe_reads_json_written_by_cli(tmp_path: Path) -> None:
     assert transcript.model == "ggml-base.bin"
     assert transcript.source == "clip.mp4"
     assert len(transcript.segments) == 2
-    assert run.call_args.kwargs == {"check": False, "capture_output": True, "text": True}
+    assert run.call_args.kwargs == {
+        "check": False,
+        "capture_output": True,
+        "text": True,
+        "timeout": None,
+    }
 
 
 def test_transcribe_cleans_up_its_temp_output(tmp_path: Path) -> None:
@@ -148,5 +153,21 @@ def test_transcribe_binary_not_found_raises(tmp_path: Path) -> None:
             language="auto",
             vocabulary_prompt="",
             source="clip.mp4",
+            run=run,
+        )
+
+
+def test_transcribe_timeout_raises(tmp_path: Path) -> None:
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    with pytest.raises(WhisperCppError, match="timed out after 120s"):
+        transcribe_with_timestamps(
+            wav_path=tmp_path / "a.wav",
+            config=_config(tmp_path),
+            language="auto",
+            vocabulary_prompt="",
+            source="clip.mp4",
+            timeout=120.0,
             run=run,
         )
