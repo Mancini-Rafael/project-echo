@@ -452,6 +452,15 @@ A few details worth knowing:
 | Local transcripts mishear names or repeat phrases | Vocabulary prompt biasing whisper | Run with `--no-vocabulary` |
 | Local dictation is slow | Large model reloaded on every press | Use a smaller or quantized model (e.g. `ggml-large-v3-turbo-q5_0.bin`) |
 
+### Known issues
+
+- **Silence is pasted as "Thank you" (local backend).** With the external mic
+  unplugged and the lid closed, macOS most likely falls back to the built-in
+  mic, which is cut off while the lid is shut. Echo then records silence, and
+  Whisper invents a phrase for it. Plug the mic back in; no restart is needed.
+  Planned fix: detect a silent recording, play the error sound, and paste
+  nothing.
+
 ## Project Layout
 
 ```
@@ -565,6 +574,7 @@ A few notes if you're sending a pull request:
 
 ### Quality of life — later
 
+- [ ] Reject silent recordings instead of pasting invented text (see Known issues)
 - [x] LaunchAgent for auto-start on login (`ec autostart on`)
 - [ ] Menu bar indicator for recording state
 - [ ] `ec status` command
