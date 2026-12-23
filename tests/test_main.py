@@ -604,3 +604,108 @@ def test_backend_flag_rejects_unknown_value(capsys) -> None:
 
     assert exc.value.code == 2
     assert "invalid choice" in capsys.readouterr().err
+
+
+# ----- login service -----
+
+
+@pytest.fixture
+def service(mocker, tmp_path: Path):
+    from echo import __main__ as main_mod
+
+    mocker.patch.object(main_mod, "PID_FILE", tmp_path / "echo-daemon.pid")
+    mocker.patch.object(main_mod.permissions, "can_control_keyboard", return_value=True)
+    daemon_cls = mocker.patch.object(main_mod, "Daemon")
+    daemon_cls.return_value.run.return_value = 1
+    return daemon_cls
+
+
+def test_service_passes_daemon_failure_to_launchd(mocker, tmp_path, fake_config, service) -> None:
+    from echo import __main__ as main_mod
+
+    _local_ready(mocker, main_mod, fake_config, tmp_path)
+    assert main_mod.main(argv=["listen", "--service", "--backend", "local"]) == 1
+    assert service.call_args.kwargs["service"] is True
+
+
+def test_service_does_not_loop_on_bad_config(mocker, service, capsys) -> None:
+    from echo import __main__ as main_mod
+    from echo.config import ConfigError
+
+    mocker.patch.object(main_mod, "load_config", side_effect=ConfigError("bad toml"))
+    assert main_mod.main(argv=["listen", "--service"]) == 0
+    assert "bad toml" in capsys.readouterr().err
+
+
+def test_service_does_not_loop_when_daemon_already_running(
+    mocker, tmp_path, fake_config, service
+) -> None:
+    from echo import __main__ as main_mod
+
+    _local_ready(mocker, main_mod, fake_config, tmp_path)
+    main_mod.PID_FILE.write_text("12345")
+    mocker.patch.object(main_mod.os, "kill", return_value=None)
+    assert main_mod.main(argv=["listen", "--service", "--backend", "local"]) == 0
+    service.assert_not_called()
+
+
+def test_service_waits_for_permission_then_restarts(mocker, tmp_path, fake_config, service) -> None:
+    from echo import __main__ as main_mod
+
+    _local_ready(mocker, main_mod, fake_config, tmp_path)
+    mocker.patch.object(main_mod.permissions, "can_control_keyboard", return_value=False)
+    wait = mocker.patch.object(main_mod.permissions, "wait_for_keyboard_control")
+    assert main_mod.main(argv=["listen", "--service", "--backend", "local"]) == 1
+    wait.assert_called_once()
+    service.assert_not_called()
+
+
+def test_autostart_on_forwards_listen_flags(mocker, tmp_path, fake_config) -> None:
+    from echo import __main__ as main_mod
+
+    mocker.patch.object(main_mod, "PID_FILE", tmp_path / "echo-daemon.pid")
+    _local_ready(mocker, main_mod, fake_config, tmp_path)
+    install = mocker.patch.object(main_mod.autostart, "install")
+    argv = ["autostart", "on", "--backend", "local", "--auto-paste"]
+    assert main_mod.main(argv=argv) == 0
+    assert install.call_args.args[0] == ["--backend", "local", "--vocabulary", "--auto-paste"]
+
+
+def test_autostart_on_refuses_while_terminal_daemon_runs(
+    mocker, tmp_path, fake_config, capsys
+) -> None:
+    from echo import __main__ as main_mod
+
+    pid_file = tmp_path / "echo-daemon.pid"
+    pid_file.write_text("12345")
+    mocker.patch.object(main_mod, "PID_FILE", pid_file)
+    mocker.patch.object(main_mod.os, "kill", return_value=None)
+    _local_ready(mocker, main_mod, fake_config, tmp_path)
+    install = mocker.patch.object(main_mod.autostart, "install")
+    assert main_mod.main(argv=["autostart", "on", "--backend", "local"]) == 1
+    install.assert_not_called()
+    assert "ec stop" in capsys.readouterr().err
+
+
+def test_autostart_on_openai_needs_key_in_config(
+    mocker, tmp_path, fake_config, monkeypatch, capsys
+):
+    from echo import __main__ as main_mod
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-shell-only")
+    mocker.patch.object(main_mod, "PID_FILE", tmp_path / "echo-daemon.pid")
+    mocker.patch.object(main_mod, "load_config", return_value=fake_config)
+    install = mocker.patch.object(main_mod.autostart, "install")
+    assert main_mod.main(argv=["autostart", "on"]) == 1
+    install.assert_not_called()
+    assert "api_key" in capsys.readouterr().err
+
+
+def test_stop_unloads_service(mocker, tmp_path, capsys) -> None:
+    from echo import __main__ as main_mod
+
+    mocker.patch.object(main_mod, "PID_FILE", tmp_path / "echo-daemon.pid")
+    stop = mocker.patch.object(main_mod.autostart, "stop", return_value=True)
+    assert main_mod.main(argv=["stop"]) == 0
+    stop.assert_called_once()
+    assert "ec start" in capsys.readouterr().err

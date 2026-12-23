@@ -6,7 +6,7 @@ import pytest
 from echo.clipboard import ClipboardError
 from echo.config import Config, HotkeyConfig
 from echo.daemon import Daemon
-from echo.recorder import RecorderError
+from echo.recorder import MicrophoneError, RecorderError
 from echo.transcriber import TranscriberError
 
 
@@ -36,6 +36,7 @@ def _make_daemon(
     transcribe_side_effect=None,
     stop_side_effect=None,
     paste_fn=None,
+    **daemon_kwargs,
 ):
     fake_session = MagicMock()
     fake_session.is_recording = True
@@ -61,6 +62,7 @@ def _make_daemon(
         copy_fn=fake_copy,
         sounds_module=fake_sounds,
         paste_fn=paste_fn,
+        **daemon_kwargs,
     )
     # Avoid touching the filesystem in tests.
     daemon._make_wav_path = lambda: Path("/tmp/echo-test.wav")  # type: ignore[method-assign]
@@ -162,3 +164,65 @@ def test_daemon_paste_failure_still_succeeds(cfg, mocker) -> None:
     fake_paste.assert_called_once()
     # Success sound still plays — transcription is on clipboard.
     sounds.play.assert_any_call(cfg.hotkey.sound_success)
+
+
+# ----- running as the login service -----
+
+
+@pytest.fixture
+def listener(mocker) -> MagicMock:
+    fake = MagicMock()
+    fake.is_alive.return_value = True
+    mocker.patch("pynput.keyboard.Listener", return_value=fake)
+    mocker.patch("echo.daemon.signal.signal")
+    mocker.patch("echo.daemon._ERROR_SOUND_SECONDS", 0)
+    return fake
+
+
+def test_service_exits_nonzero_when_mic_cannot_be_opened(cfg, mocker, listener) -> None:
+    d, session, *_ = _make_daemon(cfg, mocker, service=True)
+    session.start.side_effect = MicrophoneError("gone")
+    d.on_chord()
+    assert d.run() == 1
+
+
+def test_terminal_daemon_survives_mic_failure(cfg, mocker, listener) -> None:
+    d, session, *_ = _make_daemon(cfg, mocker)
+    session.start.side_effect = MicrophoneError("gone")
+    d.on_chord()
+    assert d.state == "idle"
+    d.request_stop()
+    assert d.run() == 0
+
+
+def test_service_does_not_exit_on_too_short_recording(cfg, mocker, listener) -> None:
+    d, *_ = _make_daemon(cfg, mocker, service=True, stop_side_effect=RecorderError("too short"))
+    d.on_chord()
+    d.on_chord()
+    d.request_stop()
+    assert d.run() == 0
+
+
+def test_run_exits_nonzero_when_hotkey_listener_dies(cfg, mocker, listener) -> None:
+    listener.is_alive.return_value = False
+    d, *_ = _make_daemon(cfg, mocker)
+    assert d.run() == 1
+
+
+def test_service_log_never_contains_dictated_text(cfg, mocker, capsys) -> None:
+    lines: list[str] = []
+    d, *_ = _make_daemon(
+        cfg, mocker, transcribe_return="my secret plan", service=True, log=lines.append
+    )
+    d.on_chord()
+    d.on_chord()
+    output = "\n".join(lines) + capsys.readouterr().err
+    assert "secret" not in output
+    assert "14 characters" in output
+
+
+def test_terminal_still_prints_dictated_text(cfg, mocker, capsys) -> None:
+    d, *_ = _make_daemon(cfg, mocker, transcribe_return="hello there")
+    d.on_chord()
+    d.on_chord()
+    assert "hello there" in capsys.readouterr().err

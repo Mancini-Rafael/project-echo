@@ -20,6 +20,8 @@ from typing import Any
 
 from openai import OpenAI
 
+from echo import autostart, permissions
+from echo.autostart import AutostartError
 from echo.backends import BACKENDS, TranscribeFn, local_transcribe_fn
 from echo.clipboard import ClipboardError, copy_to_clipboard, paste
 from echo.config import Config, ConfigError, load_config, resolve_config_path
@@ -62,6 +64,15 @@ def _add_dictation_flags(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_auto_paste_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--auto-paste",
+        action="store_true",
+        default=False,
+        help="simulate Cmd+V after transcription to paste into the focused app",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ec",
@@ -90,14 +101,19 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="overwrite an existing PID file (kills the previous claim)",
     )
-    listen_p.add_argument(
-        "--auto-paste",
-        action="store_true",
-        default=False,
-        help="simulate Cmd+V after transcription to paste into the focused app",
-    )
+    _add_auto_paste_flag(listen_p)
+    # Set by the login service: exit codes and logging meant for launchd.
+    listen_p.add_argument("--service", action="store_true", help=argparse.SUPPRESS)
 
-    sub.add_parser("stop", help="Stop a running daemon")
+    sub.add_parser("stop", help="Stop a running daemon (until next login, if it autostarts)")
+    sub.add_parser("start", help="Start the login service again after 'ec stop'")
+
+    autostart_p = sub.add_parser("autostart", help="Run the hotkey daemon at login")
+    autostart_sub = autostart_p.add_subparsers(dest="autostart_command", required=True)
+    on_p = autostart_sub.add_parser("on", help="Start now and at every login, with these flags")
+    _add_dictation_flags(on_p)
+    _add_auto_paste_flag(on_p)
+    autostart_sub.add_parser("off", help="Stop and no longer start at login")
 
     video_p = sub.add_parser(
         "video",
@@ -312,24 +328,47 @@ def _run_oneshot(args: argparse.Namespace) -> int:
 # ===== ec listen =====
 
 
+def _log_line(message: str) -> None:
+    sys.stderr.write(message + "\n")
+
+
+def _service_log_line(message: str) -> None:
+    _log_line(f"[{time.strftime('%Y-%m-%dT%H:%M:%S%z')}] [listen] {message}")
+
+
 def _run_listen(args: argparse.Namespace) -> int:
+    log = _service_log_line if args.service else _log_line
+    # launchd restarts on a non-zero exit. A restart cannot fix a bad config or
+    # another running daemon, so the service reports those and stays down.
+    permanent_failure = 0 if args.service else 1
     try:
         cfg = load_config(_config_path(), example_path=EXAMPLE_PATH)
         cfg, client, transcribe_fn = _dictation_backend(args, cfg)
     except ConfigError as e:
-        sys.stderr.write(format_error(str(e)) + "\n")
-        return 1
+        log(format_error(str(e)))
+        return permanent_failure
+
+    if args.service and not permissions.can_control_keyboard():
+        log("waiting for Accessibility permission (System Settings → Privacy & Security)")
+        permissions.wait_for_keyboard_control()
+        log("permission granted; restarting")
+        return 1  # permissions are read at process start, so begin fresh
 
     try:
         _acquire_pid_file(force=args.force)
     except ConfigError as e:
-        sys.stderr.write(format_error(str(e)) + "\n")
-        return 1
+        log(format_error(str(e)))
+        return permanent_failure
 
     try:
         paste_fn = paste if args.auto_paste else None
         daemon = Daemon(
-            config=cfg, openai_client=client, transcribe_fn=transcribe_fn, paste_fn=paste_fn
+            config=cfg,
+            openai_client=client,
+            transcribe_fn=transcribe_fn,
+            paste_fn=paste_fn,
+            service=args.service,
+            log=log,
         )
         return daemon.run()
     finally:
@@ -340,6 +379,16 @@ def _run_listen(args: argparse.Namespace) -> int:
 
 
 def _run_stop() -> int:
+    # Unload the login service first; killing its process would only make
+    # launchd restart it.
+    try:
+        if autostart.stop():
+            sys.stderr.write("stopped until next login; 'ec start' starts it again\n")
+            return 0
+    except AutostartError as e:
+        sys.stderr.write(format_error(str(e)) + "\n")
+        return 1
+
     if not PID_FILE.exists():
         sys.stderr.write("no daemon running\n")
         return 0
@@ -387,6 +436,67 @@ def _run_stop() -> int:
     except OSError:
         pass
     sys.stderr.write("daemon stopped (SIGKILL)\n")
+    return 0
+
+
+# ===== ec start / ec autostart =====
+
+
+def _running_daemon_pid() -> int | None:
+    try:
+        pid = int(PID_FILE.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return pid if pid > 0 and _is_alive(pid) else None
+
+
+def _refuse_if_terminal_daemon_runs() -> None:
+    pid = _running_daemon_pid()
+    if pid is not None and not autostart.is_loaded():
+        raise AutostartError(f"daemon already running (PID {pid}). Run 'ec stop' first.")
+
+
+def _autostart_on(args: argparse.Namespace) -> None:
+    cfg = load_config(_config_path(), example_path=EXAMPLE_PATH)
+    if args.backend == "openai" and not cfg.api_key:
+        raise ConfigError(
+            "at login there is no shell to provide OPENAI_API_KEY. Set api_key under [openai] "
+            "in the config, or use --backend local."
+        )
+    _dictation_backend(args, cfg)  # fail here, not silently at login
+    _refuse_if_terminal_daemon_runs()
+
+    listen_args = ["--backend", args.backend]
+    listen_args.append("--vocabulary" if args.vocabulary else "--no-vocabulary")
+    if args.auto_paste:
+        listen_args.append("--auto-paste")
+    whisper = shutil.which(cfg.local_whisper.binary)
+    extra = [str(Path(whisper).parent)] if whisper else []
+    autostart.install(listen_args, extra_path_dirs=extra)
+
+
+def _run_autostart(args: argparse.Namespace) -> int:
+    try:
+        if args.autostart_command == "on":
+            _autostart_on(args)
+            sys.stderr.write(f"✓ Echo runs now and at every login. Log: {autostart.LOG_PATH}\n")
+        else:
+            autostart.remove()
+            sys.stderr.write("✓ Echo no longer starts at login\n")
+    except (AutostartError, ConfigError) as e:
+        sys.stderr.write(format_error(str(e)) + "\n")
+        return 1
+    return 0
+
+
+def _run_start() -> int:
+    try:
+        _refuse_if_terminal_daemon_runs()
+        autostart.start()
+    except AutostartError as e:
+        sys.stderr.write(format_error(str(e)) + "\n")
+        return 1
+    sys.stderr.write("✓ Echo started\n")
     return 0
 
 
@@ -543,6 +653,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_listen(args)
     if args.command == "stop":
         return _run_stop()
+    if args.command == "start":
+        return _run_start()
+    if args.command == "autostart":
+        return _run_autostart(args)
     if args.command == "video":
         return _run_video(args)
     return _run_oneshot(args)

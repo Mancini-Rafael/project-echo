@@ -156,6 +156,36 @@ To restart cleanly: `uv run ec stop && uv run ec listen`.
 | `ec`, `ec listen` | `--backend openai\|local` | Transcribe with OpenAI (default) or local whisper.cpp |
 | `ec`, `ec listen` | `--no-vocabulary` | Don't send `vocabulary_prompt` (default: send it) |
 
+#### Start at login
+
+Run the daemon in the background, now and at every login, with the flags you
+normally pass to `ec listen`:
+
+```sh
+uv run ec stop                                        # if it runs in a terminal
+uv run ec autostart on --backend local --auto-paste   # run again to change flags
+```
+
+macOS then asks for **Accessibility** for `python3.12` (the service doesn't
+inherit your terminal's permissions). Turn it on under *System Settings →
+Privacy & Security → Accessibility*; Echo waits, then starts by itself.
+
+| Command | Effect |
+|---------|--------|
+| `ec stop` | Stop until the next login |
+| `ec start` | Start it again |
+| `ec autostart off` | Stop and no longer start at login |
+
+- **Restarts.** macOS restarts Echo about 10 seconds after a crash, or when the
+  microphone can't be opened even after refreshing the device list.
+- **Log.** `~/Library/Logs/echo/listen.log` holds errors and timings, never the
+  dictated text. Failed transcriptions keep their audio in `/tmp`.
+- **Permission scope.** The grant covers that Python binary, so other background
+  scripts using the same Python get it too. Updating Python can require granting
+  it again.
+- **OpenAI backend.** There is no shell at login, so set `api_key` under
+  `[openai]` in the config.
+
 #### Local dictation (no API key)
 
 Once a local model is set up ([Local models](#local-models-whispercpp)), add
@@ -430,12 +460,14 @@ project-echo/
 ├── config/                 # gitignored except config.example.toml
 ├── src/echo/
 │   ├── __init__.py
+│   ├── autostart.py        # LaunchAgent: start at login, restart on failure
 │   ├── backends.py         # OpenAI / local dictation backends (--backend)
 │   ├── __main__.py         # entry point, subcommand dispatch, PID file
 │   ├── clipboard.py        # pbcopy + osascript paste wrappers
 │   ├── config.py           # TOML loading + HotkeyConfig
 │   ├── daemon.py           # hotkey daemon state machine
 │   ├── hotkey.py           # chord parsing + ChordDetector
+│   ├── permissions.py      # Accessibility check for the login service
 │   ├── recorder.py         # RecordingSession (thread-friendly mic capture)
 │   ├── sounds.py           # afplay wrapper
 │   ├── media.py            # ffmpeg audio extraction for `ec video`
@@ -471,8 +503,8 @@ uv run ec
 
 A few notes if you're sending a pull request:
 
-- **Tests.** The recorder module is hardware-dependent and has no automated
-  tests on purpose. Everything else has reasonably tight coverage with all
+- **Tests.** Real microphone capture is hardware-dependent and has no automated
+  tests on purpose; device recovery is tested with a fake. Everything else has reasonably tight coverage with all
   external boundaries (OpenAI, pbcopy, afplay, the filesystem) mocked. New
   code in those areas should follow the same pattern — tests must not hit
   real networks, microphones, or speakers.
@@ -483,8 +515,8 @@ A few notes if you're sending a pull request:
   exceptions with actionable messages.
 - **Commits.** Use [Conventional Commits](https://www.conventionalcommits.org/)
   (`feat:`, `fix:`, `chore:`, `docs:`, etc.). CI enforces this via commitlint.
-- **Scope.** The project deliberately stays small. Local-LLM support and a
-  LaunchAgent are on the roadmap; menu bar UI and cross-platform support are
+- **Scope.** The project deliberately stays small. Local transcription and a
+  LaunchAgent are supported; menu bar UI and cross-platform support are
   not. If you're proposing a substantial new feature, open an issue first so
   we can talk about whether it fits.
 - **Bugs.** Open an issue with reproduction steps and the output of `ec
@@ -533,9 +565,9 @@ A few notes if you're sending a pull request:
 
 ### Quality of life — later
 
-- [ ] LaunchAgent for auto-start on login
+- [x] LaunchAgent for auto-start on login (`ec autostart on`)
 - [ ] Menu bar indicator for recording state
-- [ ] `ec status` and `ec restart` commands
+- [ ] `ec status` command
 - [ ] Hot-reload of config without restart
 
 ## License

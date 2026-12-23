@@ -21,12 +21,21 @@ from echo.clipboard import ClipboardError
 from echo.clipboard import copy_to_clipboard as default_copy
 from echo.config import Config
 from echo.hotkey import ChordDetector, parse_chord
-from echo.recorder import RecorderError, RecordingSession
+from echo.recorder import MicrophoneError, RecorderError, RecordingSession
 from echo.transcriber import TranscriberError
 from echo.transcriber import transcribe as default_transcribe
 from echo.ui import format_error, format_transcription
 
 State = Literal["idle", "recording", "processing"]
+
+_LISTENER_CHECK_SECONDS = 1.0
+# launchd kills our child processes when we exit, including the one playing the
+# error sound, so give it time to be heard.
+_ERROR_SOUND_SECONDS = 1.0
+
+
+def _log_to_stderr(message: str) -> None:
+    sys.stderr.write(message + "\n")
 
 
 class Daemon:
@@ -40,7 +49,11 @@ class Daemon:
         copy_fn: Callable[[str], None] = default_copy,
         sounds_module=default_sounds,
         paste_fn: Callable[[], None] | None = None,
+        service: bool = False,
+        log: Callable[[str], None] = _log_to_stderr,
     ) -> None:
+        """`service` means launchd supervises us: exit on a dead microphone so it
+        restarts us, and keep dictated text out of the log file."""
         self._config = config
         self._client = openai_client
         self._session_factory = session_factory or (
@@ -50,6 +63,9 @@ class Daemon:
         self._copy = copy_fn
         self._sounds = sounds_module
         self._paste_fn = paste_fn
+        self._service = service
+        self._log = log
+        self._exit_code = 0
 
         self._state: State = "idle"
         self._lock = threading.Lock()
@@ -85,7 +101,7 @@ class Daemon:
             elif current == "recording":
                 self._handle_stop()
         except Exception as e:
-            sys.stderr.write(format_error(f"chord callback failed: {e}") + "\n")
+            self._log(format_error(f"chord callback failed: {e}"))
             self._sounds.play(self._config.hotkey.sound_empty)
             with self._lock:
                 self._state = "idle"
@@ -97,11 +113,16 @@ class Daemon:
             session = self._session_factory()
             session.start()
         except RecorderError as e:
-            sys.stderr.write(format_error(str(e)) + "\n")
+            self._log(format_error(str(e)))
             self._sounds.play(self._config.hotkey.sound_empty)
             with self._lock:
                 self._state = "idle"
                 self._session = None
+            if self._service and isinstance(e, MicrophoneError):
+                self._log("exiting so launchd can restart Echo")
+                time.sleep(_ERROR_SOUND_SECONDS)
+                self._exit_code = 1
+                self.request_stop()
             return
         self._session = session
 
@@ -118,12 +139,13 @@ class Daemon:
             try:
                 recording = session.stop(wav_path)
             except RecorderError as e:
-                sys.stderr.write(format_error(str(e)) + "\n")
+                self._log(format_error(str(e)))
                 self._sounds.play(self._config.hotkey.sound_empty)
                 return
 
             self._sounds.play(self._config.hotkey.sound_stop)
 
+            started = time.monotonic()
             try:
                 text = self._transcribe(
                     client=self._client,
@@ -133,23 +155,27 @@ class Daemon:
                     language=self._config.language,
                 )
             except TranscriberError as e:
-                sys.stderr.write(format_error(str(e)) + "\n")
-                sys.stderr.write(f"  WAV kept at: {wav_path}\n")
+                self._log(format_error(str(e)))
+                self._log(f"  WAV kept at: {wav_path}")
                 self._sounds.play(self._config.hotkey.sound_empty)
                 return
 
             if not text:
-                sys.stderr.write(format_error("transcription empty; clipboard unchanged") + "\n")
+                self._log(format_error("transcription empty; clipboard unchanged"))
                 self._sounds.play(self._config.hotkey.sound_empty)
                 wav_path.unlink(missing_ok=True)
                 return
 
-            sys.stderr.write(format_transcription(text) + "\n")
+            if self._service:
+                elapsed = time.monotonic() - started
+                self._log(f"transcribed {len(text)} characters in {elapsed:.1f}s")
+            else:
+                self._log(format_transcription(text))
             try:
                 self._copy(text)
             except ClipboardError as e:
-                sys.stderr.write(format_error(str(e)) + "\n")
-                sys.stderr.write(f"  WAV kept at: {wav_path}\n")
+                self._log(format_error(str(e)))
+                self._log(f"  WAV kept at: {wav_path}")
                 self._sounds.play(self._config.hotkey.sound_empty)
                 return
 
@@ -159,7 +185,7 @@ class Daemon:
                 try:
                     self._paste_fn()
                 except ClipboardError as e:
-                    sys.stderr.write(format_error(f"auto-paste failed: {e}") + "\n")
+                    self._log(format_error(f"auto-paste failed: {e}"))
 
             wav_path.unlink(missing_ok=True)
         finally:
@@ -210,13 +236,12 @@ class Daemon:
         try:
             listener.start()
         except Exception as e:
-            sys.stderr.write(
+            self._log(
                 format_error(
                     f"Failed to start global hotkey listener: {e}. "
                     "Grant Accessibility access to your terminal in "
                     "System Settings → Privacy & Security → Accessibility."
                 )
-                + "\n"
             )
             return 1
 
@@ -224,10 +249,22 @@ class Daemon:
         signal.signal(signal.SIGTERM, self.request_stop)
 
         chord_label = "+".join(self._config.hotkey.chord)
-        sys.stderr.write(f"✓ Listening for {chord_label} chord. Press Ctrl-C to quit.\n")
+        hint = "" if self._service else " Press Ctrl-C to quit."
+        self._log(f"✓ Listening for {chord_label} chord.{hint}")
 
         try:
-            self._stop_event.wait()
+            # Without permission, or after an internal error, the listener thread
+            # ends on its own and the hotkey would be silently dead.
+            while not self._stop_event.wait(_LISTENER_CHECK_SECONDS):
+                if not listener.is_alive():
+                    self._log(
+                        format_error(
+                            "Hotkey listener stopped. Check System Settings → "
+                            "Privacy & Security → Accessibility."
+                        )
+                    )
+                    self._exit_code = 1
+                    break
         finally:
             listener.stop()
             if self._session is not None:
@@ -237,5 +274,5 @@ class Daemon:
                     pass
                 self._session = None
 
-        sys.stderr.write("daemon stopped\n")
-        return 0
+        self._log("daemon stopped")
+        return self._exit_code
